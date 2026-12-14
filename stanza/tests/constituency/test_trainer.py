@@ -188,6 +188,51 @@ class TestTrainer:
             tr2 = tr.load(filename)
             assert tr2.model.transitions == tr.model.transitions
 
+    def test_save_decayed_lr(self, wordvec_pretrain_file):
+        """
+        A checkpoint with a decayed LR reloads with the same LR, and its scheduler keeps the original base LRs
+
+        The optimizer is reloaded before the scheduler is built, so
+        the scheduler has to get the base LRs from the checkpoint
+        """
+        with tempfile.TemporaryDirectory(dir=TEST_WORKING_DIR) as tmpdirname:
+            tr = build_trainer(wordvec_pretrain_file)
+            base_lrs = [group['lr'] for group in tr.optimizer.param_groups]
+            tr.scheduler.step(1, 0.5)
+            for _ in range(tr.scheduler.patience + 1):
+                tr.scheduler.step(1, 0.1)
+            decayed_lrs = [group['lr'] for group in tr.optimizer.param_groups]
+            assert decayed_lrs[0] < base_lrs[0]
+
+            filename = os.path.join(tmpdirname, "parser.pt")
+            tr.save(filename, save_optimizer=True)
+            tr2 = trainer.Trainer.load(filename, load_optimizer=True)
+            assert [group['lr'] for group in tr2.optimizer.param_groups] == pytest.approx(decayed_lrs)
+            assert tr2.scheduler.state_dict()['_base_lrs'] == pytest.approx(base_lrs)
+
+    @pytest.mark.parametrize("bert_factor", [None, 0.5])
+    def test_bert_learning_rate_factor(self, wordvec_pretrain_file, bert_factor):
+        """
+        The transformer LR decays by --bert_learning_rate_factor, which by default keeps it constant
+        """
+        args = ['--bert_model', 'hf-internal-testing/tiny-bert', '--bert_finetune', '--no_multistage', '--optim', 'adamw']
+        if bert_factor is not None:
+            args += ['--bert_learning_rate_factor', str(bert_factor)]
+        tr = build_trainer(wordvec_pretrain_file, *args)
+        groups = {group['param_group_name']: group for group in tr.optimizer.param_groups}
+        assert 'bert' in groups
+        base_lr = groups['base']['lr']
+        bert_lr = groups['bert']['lr']
+
+        tr.scheduler.step(1, 0.5)
+        for _ in range(tr.scheduler.patience + 1):
+            tr.scheduler.step(1, 0.1)
+        assert groups['base']['lr'] == pytest.approx(base_lr * tr.model.args['learning_rate_factor'])
+        if bert_factor is None:
+            assert groups['bert']['lr'] == pytest.approx(bert_lr)
+        else:
+            assert groups['bert']['lr'] == pytest.approx(bert_lr * bert_factor)
+
     def test_relearn_structure(self, wordvec_pretrain_file):
         """
         Test that starting a trainer with --relearn_structure copies the old model

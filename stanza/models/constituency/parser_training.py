@@ -498,7 +498,8 @@ def iterate_training(args, trainer, train_trees, train_sequences, transitions, d
         tlogger.info("\n  ".join(stats_log_lines))
 
         old_lr = trainer.optimizer.param_groups[0]['lr']
-        trainer.scheduler.step(f1)
+        # one step per epoch
+        trainer.scheduler.step(1, f1)
         new_lr = trainer.optimizer.param_groups[0]['lr']
         if old_lr != new_lr:
             tlogger.info("Updating learning rate from %f to %f", old_lr, new_lr)

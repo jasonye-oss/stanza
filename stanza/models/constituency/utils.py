@@ -7,10 +7,10 @@ import logging
 import warnings
 
 import torch.nn as nn
-from torch import optim
 
 from stanza.models.common.doc import TEXT, Document
 from stanza.models.common.utils import get_optimizer
+from stanza.models.common.warmup_plateau_scheduler import WarmupThenPlateauScheduler
 from stanza.models.constituency.base_model import SimpleModel
 from stanza.models.constituency.parse_transitions import TransitionScheme
 from stanza.models.constituency.parse_tree import Tree
@@ -153,26 +153,37 @@ def build_scheduler(args, optimizer, first_optimizer=False):
     """
     Build the scheduler for the conparser based on its args
 
-    Used to use a warmup for learning rate, but that wasn't working very well
-    Now, we just use a ReduceLROnPlateau, which does quite well
+    The LRs are decayed when the dev score plateaus.  The scheduler is
+    stepped once per epoch, so the patience and cooldown are in epochs.
+
+    The transformer group, if the transformer is finetuned, decays by
+    its own --bert_learning_rate_factor, which by default keeps its LR
+    constant.  Its min LR is the same fraction of its starting LR as
+    for the rest of the model
     """
-    #if args.get('learning_rate_warmup', 0) <= 0:
-    #    # TODO: is there an easier way to make an empty scheduler?
-    #    lr_lambda = lambda x: 1.0
-    #else:
-    #    warmup_end = args['learning_rate_warmup']
-    #    def lr_lambda(x):
-    #        if x >= warmup_end:
-    #            return 1.0
-    #        return x / warmup_end
-
-    #scheduler = optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
-
     if first_optimizer:
-        scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='max', factor=args['learning_rate_factor'], patience=args['learning_rate_patience'], cooldown=args['learning_rate_cooldown'], min_lr=args['stage1_learning_rate_min_lr'])
+        min_lr = args['stage1_learning_rate_min_lr']
+        bert_scale = args['stage1_bert_learning_rate']
     else:
-        scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='max', factor=args['learning_rate_factor'], patience=args['learning_rate_patience'], cooldown=args['learning_rate_cooldown'], min_lr=args['learning_rate_min_lr'])
-    return scheduler
+        min_lr = args['learning_rate_min_lr']
+        bert_scale = args['bert_learning_rate']
+    factors = []
+    min_lrs = []
+    for group in optimizer.param_groups:
+        if group.get('param_group_name') == 'bert':
+            factors.append(args.get('bert_learning_rate_factor', 1.0))
+            min_lrs.append(min_lr * bert_scale)
+        else:
+            factors.append(args['learning_rate_factor'])
+            min_lrs.append(min_lr)
+    return WarmupThenPlateauScheduler(optimizer,
+                                      num_freeze_steps=0,
+                                      num_warmup_steps=0,
+                                      mode='max',
+                                      factor=factors,
+                                      patience=args['learning_rate_patience'],
+                                      cooldown=args['learning_rate_cooldown'],
+                                      min_lr=min_lrs)
 
 def initialize_linear(linear, nonlinearity, bias):
     """
