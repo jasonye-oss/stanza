@@ -1140,3 +1140,43 @@ class TestLoadReduceLROnPlateau:
             our_sched.step(1, score)
             for torch_group, our_group in zip(torch_opt.param_groups, our_opt.param_groups):
                 assert our_group['lr'] == approx(torch_group['lr'])
+
+class TestPerGroupFactor:
+    def test_each_group_decays_by_its_own_factor(self):
+        """
+        A list of factors decays each group by its own factor, all at the same time
+        """
+        opt = two_group_optimizer([1.0, 0.1])
+        sched = WarmupThenPlateauScheduler(opt, num_freeze_steps=0, num_warmup_steps=0,
+                                           mode='max', factor=[0.5, 0.8], patience=0)
+        sched.step(1, 0.5)
+        sched.step(1, 0.1)
+        assert opt.param_groups[0]['lr'] == approx(0.5)
+        assert opt.param_groups[1]['lr'] == approx(0.08)
+        sched.step(1, 0.1)
+        assert opt.param_groups[0]['lr'] == approx(0.25)
+        assert opt.param_groups[1]['lr'] == approx(0.064)
+
+    def test_factor_one_does_not_decay(self):
+        """
+        A group with factor 1.0 keeps its LR while the others decay
+        """
+        opt = two_group_optimizer([1.0, 0.009])
+        sched = WarmupThenPlateauScheduler(opt, num_freeze_steps=0, num_warmup_steps=0,
+                                           mode='max', factor=[0.6, 1.0], patience=0, min_lr=[0.02, 0.0])
+        sched.step(1, 0.5)
+        for _ in range(20):
+            sched.step(1, 0.1)
+        assert opt.param_groups[0]['lr'] == approx(0.02)
+        assert opt.param_groups[1]['lr'] == approx(0.009)
+
+    def test_factor_length_must_match(self):
+        opt = two_group_optimizer([1.0, 0.1])
+        with pytest.raises(ValueError):
+            WarmupThenPlateauScheduler(opt, num_freeze_steps=0, num_warmup_steps=0, factor=[0.5])
+
+    @pytest.mark.parametrize("factor", [[0.5, 1.5], [0.5, 0.0]])
+    def test_factor_out_of_range_raises(self, factor):
+        opt = two_group_optimizer([1.0, 0.1])
+        with pytest.raises(ValueError):
+            WarmupThenPlateauScheduler(opt, num_freeze_steps=0, num_warmup_steps=0, factor=factor)

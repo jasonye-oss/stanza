@@ -82,9 +82,13 @@ class WarmupThenPlateauScheduler:
     mode : str
         ``'min'`` or ``'max'`` – whether a lower or higher metric is
         better (same semantics as ReduceLROnPlateau).
-    factor : float
+    factor : float or list[float]
         Factor by which the LR is multiplied on each plateau decay
-        (default 0.1).  Must be < 1.  Ignored when patience is None.
+        (default 0.1).  Ignored when patience is None.  A single
+        factor must be < 1.  A list gives each param group its own
+        factor, each > 0 and <= 1, where 1 means that group's LR does
+        not decay.  All of the groups decay at the same time, when the
+        metric plateaus.
     patience : int or None
         Number of *training steps* with no improvement to tolerate
         before decaying (default 10_000).  Pass ``None`` to disable
@@ -125,7 +129,7 @@ class WarmupThenPlateauScheduler:
         num_warmup_steps: int,
         # --- plateau args ---
         mode: str = "min",
-        factor: float = 0.1,
+        factor: float | list[float] = 0.1,
         patience: int | None = 10_000,
         cooldown: int = 0,
         threshold: float = 1e-4,
@@ -135,8 +139,12 @@ class WarmupThenPlateauScheduler:
         verbose: bool = False,
         reset_optimizer_on_unfreeze: bool = False,
     ):
-        if patience is not None and factor >= 1.0:
-            raise ValueError(f"factor must be < 1.0, got {factor}")
+        if patience is not None:
+            if isinstance(factor, (list, tuple)):
+                if any(f <= 0.0 or f > 1.0 for f in factor):
+                    raise ValueError(f"each factor must be > 0 and <= 1.0, got {factor}")
+            elif factor >= 1.0:
+                raise ValueError(f"factor must be < 1.0, got {factor}")
         if mode not in ("min", "max"):
             raise ValueError(f"mode must be 'min' or 'max', got {mode!r}")
         if threshold_mode not in ("rel", "abs"):
@@ -179,6 +187,17 @@ class WarmupThenPlateauScheduler:
             self.min_lrs = list(min_lr)
         else:
             self.min_lrs = [min_lr] * num_groups
+
+        # Normalise factor to a per-group list
+        if isinstance(factor, (list, tuple)):
+            if len(factor) != num_groups:
+                raise ValueError(
+                    f"factor length ({len(factor)}) must match "
+                    f"number of param groups ({num_groups})"
+                )
+            self.factors = list(factor)
+        else:
+            self.factors = [factor] * num_groups
 
         # Step-based phase tracking
         self._total_steps: int = 0
@@ -391,14 +410,14 @@ class WarmupThenPlateauScheduler:
             return current > threshold_val
 
     def _decay_lrs(self):
-        for i, (group, floor) in enumerate(
-            zip(self.optimizer.param_groups, self._floors())
+        for i, (group, floor, factor) in enumerate(
+            zip(self.optimizer.param_groups, self._floors(), self.factors)
         ):
             old_lr = group["lr"]
-            new_lr = max(old_lr * self.factor, floor)
+            new_lr = max(old_lr * factor, floor)
             if old_lr - new_lr > self.eps:
                 group["lr"] = new_lr
-                self._plateau_multipliers[i] *= self.factor
+                self._plateau_multipliers[i] *= factor
                 if self.verbose:
                     print(
                         f"  WarmupThenPlateauScheduler: group {i} LR "
